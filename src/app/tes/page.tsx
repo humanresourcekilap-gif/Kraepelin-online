@@ -39,6 +39,16 @@ function answerKey(column: number, pair: number) {
   return `${column}-${pair}`;
 }
 
+function backupStorageKey(assessmentId: string) {
+  return `kraepelin_answers_backup_${assessmentId}`;
+}
+
+type PendingAnswerItem = {
+  columnNumber: number;
+  pairNumber: number;
+  answerValue: string;
+};
+
 function getFirstUnanswered(
   answers: Record<string, string>,
   column: number
@@ -80,6 +90,8 @@ export default function TesPage() {
   const timeoutSubmitStartedRef = useRef(false);
   const savingCountRef = useRef(0);
   const sessionRef = useRef<AssessmentSession | null>(null);
+  const pendingAnswersRef = useRef<Record<string, PendingAnswerItem>>({});
+  const isFlushingRef = useRef(false);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -141,45 +153,104 @@ export default function TesPage() {
     return column === currentColumn && answers[key] !== "";
   }).length;
 
-  const saveAnswer = useCallback(
-    async (column: number, pair: number, value: string) => {
-      if (!session || isFinished || submittingRef.current) return;
+  const flushPendingAnswers = useCallback(async () => {
+    const activeSession = sessionRef.current;
+    if (
+      !activeSession ||
+      isFinished ||
+      submittingRef.current ||
+      isFlushingRef.current
+    ) {
+      return;
+    }
 
-      savingCountRef.current += 1;
-      setIsSaving(true);
+    const entries = Object.entries(pendingAnswersRef.current);
+    if (entries.length === 0) return;
 
-      try {
-        const response = await fetch("/api/assessment/answers", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            assessmentId: session.assessmentId,
-            columnNumber: column + 1,
-            pairNumber: pair + 1,
-            answerValue: value,
-          }),
-        });
+    // Ambil snapshot antrean saat ini dan kosongkan sementara agar ketikan baru tetap terpisah
+    const batchPayload = entries.map(([, item]) => item);
+    const sentKeys = entries.map(([key]) => key);
+    for (const key of sentKeys) {
+      delete pendingAnswersRef.current[key];
+    }
 
-        const result = await response.json().catch(() => ({}));
+    isFlushingRef.current = true;
+    savingCountRef.current += 1;
+    setIsSaving(true);
 
-        if (!response.ok) {
-          setNotice(
-            result.error ??
-            "Jawaban belum berhasil disimpan. Periksa koneksi internet."
-          );
+    try {
+      const response = await fetch("/api/assessment/answers", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          assessmentId: activeSession.assessmentId,
+          answers: batchPayload,
+        }),
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        // Kembalikan item yang gagal terkirim ke antrean (jangan timpa jika ada ketikan lebih baru)
+        for (const [key, item] of entries) {
+          if (!pendingAnswersRef.current[key]) {
+            pendingAnswersRef.current[key] = item;
+          }
         }
-      } catch {
         setNotice(
-          "Koneksi bermasalah. Jawaban mungkin belum tersimpan ke server."
+          result.error ??
+            "Koneksi sempat terganggu. Jawaban tersimpan aman di perangkat dan akan disinkronkan otomatis."
         );
-      } finally {
-        savingCountRef.current = Math.max(0, savingCountRef.current - 1);
-        setIsSaving(savingCountRef.current > 0);
+      } else {
+        setNotice((prev) =>
+          prev.includes("disimpan") || prev.includes("Koneksi") ? "" : prev
+        );
       }
+    } catch {
+      for (const [key, item] of entries) {
+        if (!pendingAnswersRef.current[key]) {
+          pendingAnswersRef.current[key] = item;
+        }
+      }
+      setNotice(
+        "Koneksi bermasalah. Jawaban tersimpan aman di perangkat dan akan dikirim ulang otomatis."
+      );
+    } finally {
+      isFlushingRef.current = false;
+      savingCountRef.current = Math.max(0, savingCountRef.current - 1);
+      setIsSaving(savingCountRef.current > 0);
+    }
+  }, [isFinished]);
+
+  const queueAnswerForSync = useCallback(
+    (column: number, pair: number, value: string) => {
+      const key = answerKey(column, pair);
+      pendingAnswersRef.current[key] = {
+        columnNumber: column + 1,
+        pairNumber: pair + 1,
+        answerValue: value,
+      };
     },
-    [session, isFinished]
+    []
   );
+
+  // Flush batch jawaban setiap kali berpindah kolom (hanya ~1 request per kolom, anti rate-limit)
+  useEffect(() => {
+    if (!session || isFinished) return;
+    void flushPendingAnswers();
+  }, [currentColumn, session, isFinished, flushPendingAnswers]);
+
+  // Flush berkala tiap 6 detik jika masih ada jawaban tertunda di antrean (mis. saat retry koneksi)
+  useEffect(() => {
+    if (!session || isFinished) return;
+    const id = window.setInterval(() => {
+      if (Object.keys(pendingAnswersRef.current).length > 0) {
+        void flushPendingAnswers();
+      }
+    }, 6_000);
+    return () => window.clearInterval(id);
+  }, [session, isFinished, flushPendingAnswers]);
 
   const submitAssessment = useCallback(
     async (reason: "MANUAL" | "TIMEOUT") => {
@@ -205,12 +276,26 @@ export default function TesPage() {
       setIsSubmitting(true);
       setNotice(
         reason === "TIMEOUT"
-          ? "Waktu habis. Sistem sedang mengakhiri tes..."
+          ? "Waktu habis. Sistem sedang mengirim dan menyimpan seluruh jawaban Anda..."
           : "Mengirim jawaban..."
       );
 
+      // Gabungkan jawaban state + backup localStorage agar tidak ada satu pun jawaban yang tertinggal
+      let allAnswersToSubmit: Record<string, string> = { ...answersRef.current };
+      try {
+        const rawBackup = localStorage.getItem(
+          backupStorageKey(session.assessmentId)
+        );
+        if (rawBackup) {
+          const parsedBackup = JSON.parse(rawBackup) as Record<string, string>;
+          allAnswersToSubmit = { ...parsedBackup, ...allAnswersToSubmit };
+        }
+      } catch {
+        // Abaikan error baca localStorage
+      }
+
       // Cegah skenario F-01: gagal kirim bukan akhir dari
-      // segalanya. Kesalahan jaringan/500 dicoba ulang
+      // segalanya. Kesalahan jaringan/429/500 dicoba ulang
       // beberapa kali sebelum menyerahkan kontrol ke user.
       const maxAttempts = 3;
       const retryDelayMs = 1_500;
@@ -224,32 +309,37 @@ export default function TesPage() {
             body: JSON.stringify({
               assessmentId: session.assessmentId,
               reason,
-              answers: answersRef.current,
+              answers: allAnswersToSubmit,
             }),
           });
 
           const result = await response.json().catch(() => ({}));
 
           if (!response.ok || !result.success) {
-            // Error protokol (400/401/409 ret.) tidak akan
+            // Error protokol (400/401/409 dsb.) tidak akan
             // berubah dengan dicoba ulang — berhenti segera.
             const protocolError = new Error(
               result.message ??
-              result.error ??
-              "Tes belum berhasil dikirim."
+                result.error ??
+                "Tes belum berhasil dikirim. Periksa koneksi internet lalu coba kirim ulang."
             ) as Error & { status?: number };
             protocolError.status = response.status;
             throw protocolError;
           }
 
+          pendingAnswersRef.current = {};
           setIsFinished(true);
           sessionStorage.removeItem("kraepelin_assessment_session");
+          try {
+            localStorage.removeItem(backupStorageKey(session.assessmentId));
+          } catch {}
           router.push("/selesai");
           return;
         } catch (error) {
           const status = (error as { status?: number }).status;
           const isRetryable =
-            attempt < maxAttempts && (status === undefined || status >= 500);
+            attempt < maxAttempts &&
+            (status === undefined || status === 429 || status >= 500);
 
           if (!isRetryable) {
             submittingRef.current = false;
@@ -257,7 +347,7 @@ export default function TesPage() {
             setNotice(
               error instanceof Error
                 ? error.message
-                : "Terjadi kesalahan saat mengirim tes. Periksa koneksi lalu coba lagi."
+                : "Terjadi kesalahan saat mengirim tes. Periksa koneksi lalu coba kirim ulang."
             );
             return;
           }
@@ -368,6 +458,41 @@ export default function TesPage() {
           }
         }
 
+        // Gabungkan dengan backup localStorage jika ada jawaban yang belum sempat terkirim sebelum reload
+        try {
+          const rawBackup = localStorage.getItem(
+            backupStorageKey(session!.assessmentId)
+          );
+          if (rawBackup) {
+            const parsedBackup = JSON.parse(rawBackup) as Record<string, string>;
+            for (const [key, val] of Object.entries(parsedBackup)) {
+              if (!restored[key] && /^[0-9]$/.test(String(val))) {
+                const [colStr, pairStr] = key.split("-");
+                const col = Number(colStr);
+                const pair = Number(pairStr);
+                if (
+                  Number.isInteger(col) &&
+                  col >= 0 &&
+                  col < TOTAL_COLUMNS &&
+                  Number.isInteger(pair) &&
+                  pair >= 0 &&
+                  pair < ANSWERS_PER_COLUMN
+                ) {
+                  restored[key] = String(val);
+                  pendingAnswersRef.current[key] = {
+                    columnNumber: col + 1,
+                    pairNumber: pair + 1,
+                    answerValue: String(val),
+                  };
+                }
+              }
+            }
+          }
+        } catch {
+          // Abaikan error localStorage
+        }
+
+        answersRef.current = restored;
         setAnswers(restored);
       } catch (error) {
         if (!cancelled) {
@@ -485,12 +610,23 @@ export default function TesPage() {
     if (!digit) return;
 
     const key = answerKey(column, pair);
+    const updated = { ...answersRef.current, [key]: digit };
+    answersRef.current = updated;
 
-    setAnswers((previous) => ({ ...previous, [key]: digit }));
-    setNotice("");
+    setAnswers(updated);
 
-    // Simpan segera ke server; tidak hanya mengandalkan state browser.
-    void saveAnswer(column, pair, digit);
+    // Backup segera ke localStorage agar aman dari gangguan koneksi / reload
+    try {
+      localStorage.setItem(
+        backupStorageKey(session.assessmentId),
+        JSON.stringify(updated)
+      );
+    } catch {
+      // Abaikan jika storage penuh/tidak tersedia
+    }
+
+    // Masukkan ke antrean batch autosave (dikirim saat pindah kolom / berkala 6 detik)
+    queueAnswerForSync(column, pair, digit);
   }
 
   function handleKeyDown(
@@ -571,8 +707,41 @@ export default function TesPage() {
 
   if (remainingSeconds === 0 && !isFinished) {
     return (
-      <main className="flex min-h-dvh items-center justify-center bg-white p-6 text-gray-700">
-        <p className="text-sm">Waktu habis. Sistem sedang menyelesaikan tes...</p>
+      <main className="flex min-h-dvh items-center justify-center bg-slate-50 p-6 text-slate-800">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+          {isSubmitting ? (
+            <div className="flex flex-col items-center gap-3">
+              <div className="h-8 w-8 animate-spin rounded-full border-4 border-orange-500 border-t-transparent" />
+              <h1 className="text-base font-bold text-slate-900">
+                Waktu Habis
+              </h1>
+              <p className="text-sm text-slate-600">
+                Sistem sedang mengirim dan menyimpan seluruh jawaban Anda ({answeredCount} jawaban)...
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center gap-3">
+              <h1 className="text-base font-bold text-slate-900">
+                Pengiriman Jawaban Tertunda
+              </h1>
+              <p className="text-sm text-rose-600">
+                {notice ||
+                  "Gagal terhubung ke server saat mengirim jawaban. Periksa koneksi internet Anda."}
+              </p>
+              <p className="text-xs text-slate-500">
+                Jangan tutup halaman ini. Seluruh {answeredCount} jawaban Anda tetap tersimpan aman di perangkat ini.
+              </p>
+              <button
+                type="button"
+                onClick={() => void submitAssessment("TIMEOUT")}
+                className="mt-2 inline-flex items-center justify-center gap-2 rounded-xl bg-orange-500 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-orange-600 transition"
+              >
+                <Send size={16} />
+                Coba Kirim Ulang Sekarang
+              </button>
+            </div>
+          )}
+        </div>
       </main>
     );
   }

@@ -83,13 +83,41 @@ export async function GET(request: NextRequest) {
   });
 }
 
-// Menyimpan satu jawaban secara real-time.
+type SingleAnswerInput = {
+  columnNumber?: unknown;
+  pairNumber?: unknown;
+  answerValue?: unknown;
+};
+
+function parseValidAnswer(
+  item: SingleAnswerInput
+): { columnNumber: number; pairNumber: number; answerValue: string } | null {
+  const { columnNumber, pairNumber, answerValue } = item;
+  if (
+    typeof columnNumber !== "number" ||
+    !Number.isInteger(columnNumber) ||
+    columnNumber < 1 ||
+    columnNumber > TOTAL_COLUMNS ||
+    typeof pairNumber !== "number" ||
+    !Number.isInteger(pairNumber) ||
+    pairNumber < 1 ||
+    pairNumber > ANSWERS_PER_COLUMN ||
+    typeof answerValue !== "string" ||
+    !/^[0-9]$/.test(answerValue)
+  ) {
+    return null;
+  }
+  return { columnNumber, pairNumber, answerValue };
+}
+
+// Menyimpan jawaban secara batch maupun satuan (backward-compatible).
 export async function POST(request: NextRequest) {
   let body: {
-    assessmentId?: string;
-    columnNumber?: number;
-    pairNumber?: number;
-    answerValue?: string;
+    assessmentId?: unknown;
+    columnNumber?: unknown;
+    pairNumber?: unknown;
+    answerValue?: unknown;
+    answers?: unknown;
   };
 
   try {
@@ -98,7 +126,7 @@ export async function POST(request: NextRequest) {
     return jsonError("Format permintaan tidak valid.", 400);
   }
 
-  const { assessmentId, columnNumber, pairNumber, answerValue } = body;
+  const { assessmentId } = body;
 
   if (
     typeof assessmentId !== "string" ||
@@ -114,19 +142,35 @@ export async function POST(request: NextRequest) {
     return jsonError("Sesi tidak sah. Silakan mulai kembali.", 401);
   }
 
-  if (
-    typeof columnNumber !== "number" ||
-    !Number.isInteger(columnNumber) ||
-    columnNumber < 1 ||
-    columnNumber > TOTAL_COLUMNS ||
-    typeof pairNumber !== "number" ||
-    !Number.isInteger(pairNumber) ||
-    pairNumber < 1 ||
-    pairNumber > ANSWERS_PER_COLUMN ||
-    typeof answerValue !== "string" ||
-    !/^[0-9]$/.test(answerValue)
-  ) {
-    return jsonError("Data jawaban tidak valid.", 400);
+  // Normalisasi input: mendukung batch (`answers: [...]`) atau single item.
+  const validItemsMap = new Map<
+    string,
+    { columnNumber: number; pairNumber: number; answerValue: string }
+  >();
+
+  if (Array.isArray(body.answers)) {
+    if (body.answers.length === 0) {
+      return NextResponse.json({ success: true, savedCount: 0 });
+    }
+    if (body.answers.length > TOTAL_COLUMNS * ANSWERS_PER_COLUMN) {
+      return jsonError("Jumlah jawaban melebihi batas maksimal tes.", 400);
+    }
+    for (const rawItem of body.answers) {
+      if (!rawItem || typeof rawItem !== "object") {
+        return jsonError("Data jawaban batch tidak valid.", 400);
+      }
+      const parsed = parseValidAnswer(rawItem as SingleAnswerInput);
+      if (!parsed) {
+        return jsonError("Data jawaban dalam batch tidak valid.", 400);
+      }
+      validItemsMap.set(`${parsed.columnNumber}-${parsed.pairNumber}`, parsed);
+    }
+  } else {
+    const parsed = parseValidAnswer(body);
+    if (!parsed) {
+      return jsonError("Data jawaban tidak valid.", 400);
+    }
+    validItemsMap.set(`${parsed.columnNumber}-${parsed.pairNumber}`, parsed);
   }
 
   const { data: assessment, error: assessmentError } =
@@ -156,47 +200,30 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  // Berikan grace period 15 detik setelah deadline sesi untuk memastikan jawaban akhir tersimpan
-  if (now >= deadlineAt + 15_000) {
+  // Berikan grace period 30 detik setelah deadline sesi untuk memastikan batch akhir tersimpan
+  if (now >= deadlineAt + 30_000) {
     return jsonError("Waktu tes telah habis.", 410);
   }
 
-  // Ambil durasi kolom dan transisi dinamis dari sesi assessment
-  const colDurationMs = (assessment.durasi_kolom_detik ?? 15) * 1000;
-  const transDurationMs = (assessment.durasi_transisi_detik ?? 1) * 1000;
-  const cycleMs = colDurationMs + transDurationMs;
-
-  const elapsedMs = Math.max(0, now - startedAt);
-  const currentColumnIndex = Math.floor(elapsedMs / cycleMs);
-  const serverCalculatedColumn = Math.min(TOTAL_COLUMNS, currentColumnIndex + 1);
-
-  // Toleransi kolom: perkenankan jawaban selama nomor kolom valid dan dalam rentang wajar (+/- 3 kolom dari server)
-  // Ini mencegah jawaban hilang jika ada perbedaan waktu browser atau latensi jaringan.
-  if (Math.abs(columnNumber - serverCalculatedColumn) > 4 && now < deadlineAt) {
-    console.warn(
-      `[ANSWERS WARN] Kolom ${columnNumber} berbeda dari estimasi server ${serverCalculatedColumn}`
-    );
-  }
+  const updatedAtIso = new Date().toISOString();
+  const records = Array.from(validItemsMap.values()).map((item) => ({
+    id_sesi_assessment: assessmentId,
+    nomor_kolom: item.columnNumber,
+    nomor_pasangan: item.pairNumber,
+    nilai_jawaban: item.answerValue,
+    diperbarui_pada: updatedAtIso,
+  }));
 
   const { error: saveError } = await supabaseAdmin
     .from("jawaban_assessment")
-    .upsert(
-      {
-        id_sesi_assessment: assessmentId,
-        nomor_kolom: columnNumber,
-        nomor_pasangan: pairNumber,
-        nilai_jawaban: answerValue,
-        diperbarui_pada: new Date().toISOString(),
-      },
-      {
-        onConflict: "id_sesi_assessment,nomor_kolom,nomor_pasangan",
-      }
-    );
+    .upsert(records, {
+      onConflict: "id_sesi_assessment,nomor_kolom,nomor_pasangan",
+    });
 
   if (saveError) {
     console.error("Gagal menyimpan jawaban:", saveError);
     return jsonError("Jawaban gagal disimpan ke database.", 500);
   }
 
-  return NextResponse.json({ success: true });
+  return NextResponse.json({ success: true, savedCount: records.length });
 }

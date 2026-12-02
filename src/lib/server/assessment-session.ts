@@ -18,11 +18,11 @@ export const TOTAL_DURATION_MS =
 
 /**
  * Grace period cookie setelah batas waktu tes.
- * Memberi window bagi client untuk mengirim submit
- * TIMEOUT setelah waktu habis (recovery), tanpa
- * memengaruhi validasi deadline di sisi server.
+ * Memberi window 15 menit bagi client untuk mengirim submit
+ * TIMEOUT setelah waktu habis (misal saat ganti jaringan/recovery),
+ * tanpa memengaruhi validasi deadline di sisi server.
  */
-export const COOKIE_GRACE_MS = 5 * 60 * 1000;
+export const COOKIE_GRACE_MS = 15 * 60 * 1000;
 
 // ==================================================
 // TANDA TANGAN COOKIE SESI

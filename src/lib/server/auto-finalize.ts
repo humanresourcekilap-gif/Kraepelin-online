@@ -10,10 +10,11 @@ import type { EducationGroup } from "@/lib/server/kraepelin-norma";
 const VERSI_SCORING = "kraepelin-v1";
 
 /**
- * Grace period 60 detik setelah batas_waktu agar tidak bentrok
- * dengan auto-submit normal dari browser kandidat saat timer habis.
+ * Grace period 3 menit setelah batas_waktu agar kandidat yang mengalami
+ * gangguan koneksi/ganti jaringan saat waktu habis masih punya kesempatan
+ * mengirim ulang seluruh jawaban backup sebelum auto-finalize berjalan.
  */
-export const AUTO_FINALIZE_GRACE_MS = 60_000;
+export const AUTO_FINALIZE_GRACE_MS = 3 * 60 * 1000;
 
 function tentukanKelompokPendidikan(
   jenjangPendidikan: string,
