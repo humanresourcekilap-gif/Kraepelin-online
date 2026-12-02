@@ -6,6 +6,7 @@ import {
   getAssessmentSecret,
 } from "@/lib/server/assessment-session";
 import { getTestSettings } from "@/lib/server/admin-settings";
+import { finalizeExpiredSession } from "@/lib/server/auto-finalize";
 
 // ============================================
 // VALIDASI ID KANDIDAT
@@ -169,15 +170,22 @@ export async function POST(request: NextRequest) {
         return response;
       } else {
         // Sesi sudah lewat batas waktu (kadaluarsa).
-        // Tutup sesi menggantung ini menjadi SELESAI di database.
-        await supabaseAdmin
-          .from("sesi_assessment")
-          .update({
-            status: "SELESAI",
-            diselesaikan_pada: sesiAktif.batas_waktu,
-            diperbarui_pada: new Date().toISOString(),
-          })
-          .eq("id", sesiAktif.id);
+        // Hitung skor dari jawaban yang tersimpan dan tutup sesi menjadi SELESAI secara atomik.
+        const finalized = await finalizeExpiredSession(sesiAktif.id, {
+          skipGrace: true,
+        });
+
+        if (!finalized) {
+          await supabaseAdmin
+            .from("sesi_assessment")
+            .update({
+              status: "SELESAI",
+              diselesaikan_pada: sesiAktif.batas_waktu,
+              diperbarui_pada: new Date().toISOString(),
+            })
+            .eq("id", sesiAktif.id)
+            .eq("status", "SEDANG_BERLANGSUNG");
+        }
 
         if (!isAssessmentTestMode) {
           return NextResponse.json(

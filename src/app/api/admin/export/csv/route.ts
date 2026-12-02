@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAdminSession } from "@/lib/server/admin-session";
 import { supabaseAdmin } from "@/lib/server/supabase-admin";
+import { finalizeAllExpiredSessions } from "@/lib/server/auto-finalize";
 
 function escapeCsvField(val: unknown): string {
   if (val === null || val === undefined) return '""';
@@ -36,6 +37,9 @@ export async function GET() {
   }
 
   try {
+    // 0. Auto-finalize sesi yang sudah melewati batas waktu sebelum ekspor CSV
+    await finalizeAllExpiredSessions();
+
     // 1. Ambil seluruh kandidat
     const { data: candidates, error: candidateError } = await supabaseAdmin
       .from("kandidat")

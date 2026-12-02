@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAdminSession } from "@/lib/server/admin-session";
 import { supabaseAdmin } from "@/lib/server/supabase-admin";
+import { finalizeAllExpiredSessions } from "@/lib/server/auto-finalize";
 
 type SessionData = {
   id: string;
@@ -30,6 +31,9 @@ export async function GET(request: NextRequest) {
   const filterPosisi = searchParams.get("posisi") || "SEMUA";
 
   try {
+    // 0. Auto-finalize sesi yang sudah melewati batas waktu + grace period
+    await finalizeAllExpiredSessions();
+
     // 1. Ambil data kandidat
     let query = supabaseAdmin
       .from("kandidat")

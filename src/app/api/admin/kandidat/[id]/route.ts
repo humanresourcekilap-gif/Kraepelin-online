@@ -3,6 +3,10 @@ import { getAdminSession } from "@/lib/server/admin-session";
 import { supabaseAdmin } from "@/lib/server/supabase-admin";
 import { hitungRekapScoring, type JawabanKandidat } from "@/lib/server/kraepelin-scoring";
 import { calculateKraepelin, type KraepelinColumnInput } from "@/lib/server/kraepelin";
+import {
+  finalizeExpiredSession,
+  isSessionExpiredForAutoFinalize,
+} from "@/lib/server/auto-finalize";
 
 type ColumnBreakdownItem = {
   kolom: number;
@@ -41,7 +45,7 @@ export async function GET(
     }
 
     // 2. Ambil sesi assessment terbaru
-    const { data: assessmentSession, error: sessionError } = await supabaseAdmin
+    const { data: initialSession, error: sessionError } = await supabaseAdmin
       .from("sesi_assessment")
       .select("*")
       .eq("id_kandidat", candidateId)
@@ -51,6 +55,29 @@ export async function GET(
 
     if (sessionError) {
       console.error("Gagal mengambil sesi:", sessionError);
+    }
+
+    let assessmentSession = initialSession;
+
+    // 2b. Jika sesi masih SEDANG_BERLANGSUNG tapi batas waktunya sudah lewat, auto-finalize sekarang
+    if (
+      assessmentSession &&
+      isSessionExpiredForAutoFinalize(
+        assessmentSession.status,
+        assessmentSession.batas_waktu
+      )
+    ) {
+      const finalized = await finalizeExpiredSession(assessmentSession.id);
+      if (finalized) {
+        const refreshed = await supabaseAdmin
+          .from("sesi_assessment")
+          .select("*")
+          .eq("id", assessmentSession.id)
+          .maybeSingle();
+        if (!refreshed.error && refreshed.data) {
+          assessmentSession = refreshed.data;
+        }
+      }
     }
 
     // Ambil hasil assessment jika ada
