@@ -198,12 +198,15 @@ export default function CandidateDetailPage({
 
   // Siapkan data grafik Recharts (50 kolom)
   const chartData = breakdown.map((item) => ({
-    kolom: `K${item.kolom}`,
+    kolom: item.kolom,
+    kolomLabel: `K${item.kolom}`,
     kolomNomor: item.kolom,
     benar: item.benar,
     salah: item.salah,
     skip: item.skipDiperhitungkan,
+    skipDiperhitungkan: item.skipDiperhitungkan,
     terjawab: item.terjawab,
+    posisiTerakhir: item.posisiTerakhir,
   }));
 
   // Hitung akumulasi total benar, salah, dan terjawab dari seluruh 50 kolom
